@@ -184,7 +184,7 @@ class TicketAnalysis(BaseModel):
     language: Literal["English", "Urdu", "Roman Urdu"]
     product_mentioned: Optional[str] = Field(default=None, description="Product name if mentioned, else null")
     summary: str = Field(description="One short sentence in English")
-    on_topic: bool = Field(description="True if the message is about the shop, its products, prices, orders, "
+     on_topic: bool = Field(description="True if the message is about the shop, its products, prices, orders, "
                                        "delivery, payment or returns, or is a greeting or thanks. "
                                        "False for unrelated topics such as cricket, homework, coding or general knowledge.")
 ANALYSIS_PROMPT = ChatPromptTemplate.from_messages([
