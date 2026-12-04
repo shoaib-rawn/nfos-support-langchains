@@ -1,22 +1,24 @@
-
 import os, uuid
 import streamlit as st
 
 st.set_page_config(page_title="NFOS customer support", page_icon="🛒", layout="centered",
                    initial_sidebar_state="expanded")
-try:
-    os.environ.setdefault("GROQ_API_KEY", st.secrets["GROQ_API_KEY"])
-except Exception:
-    pass
+for key in ["GROQ_API_KEY", "CHAT_MODEL"]:
+    try:
+        os.environ.setdefault(key, st.secrets[key])
+    except Exception:
+        pass
 if not os.environ.get("GROQ_API_KEY"):
     st.error("GROQ_API_KEY missing. Add it in the app's Streamlit secrets.")
     st.stop()
 
 import nfos_core
 
+CHAT_MODEL = os.environ.get("CHAT_MODEL", "openai/gpt-oss-20b")
+
 @st.cache_resource
-def load():
-    return nfos_core.build()
+def load(model_name):
+    return nfos_core.build(model_name)
 
 @st.cache_data
 def catalog():
@@ -26,7 +28,7 @@ def catalog():
     df["stock"] = df["in_stock"].map(lambda v: "Yes" if bool(v) else "Out of stock")
     return df
 
-analysis_chain, agent = load()
+analysis_chain, agent = load(CHAT_MODEL)
 
 MAX_MSG, MAX_CHARS = 20, 300
 ss = st.session_state
@@ -35,7 +37,7 @@ ss.setdefault("history", [])          # (role, text, receipt ya None)
 ss.setdefault("last", None)
 
 st.title("NFOS customer support")
-st.caption("LangChain + LangGraph agent · prices from the real rate list · English or Roman Urdu")
+st.caption(f"LangChain + LangGraph agent · prices from the real rate list · English or Roman Urdu · model: {CHAT_MODEL}")
 
 with st.sidebar:
     tab_items, tab_info = st.tabs(["Shop items", "Analysis"])
@@ -110,11 +112,15 @@ if q:
             with st.spinner("Soch raha hoon..."):
                 try:
                     reply, used, rec = nfos_core.answer_full(agent, q, ss.thread_id)
-                except Exception:
-                    reply, used, rec = "Assistant abhi busy hai, thori der baad koshish karein.", [], None
+                except Exception as e:
+                    print("AGENT ERROR:", repr(e), flush=True)
+                    reply = ("Assistant abhi busy hai, thori der baad koshish karein. "
+                             f"(debug: {type(e).__name__}: {str(e)[:200]})")
+                    used, rec = [], None
                 try:
                     analysis = analysis_chain.invoke({"ticket_content": q})
-                except Exception:
+                except Exception as e:
+                    print("ANALYSIS ERROR:", repr(e), flush=True)
                     analysis = None
             st.markdown(reply)
         ss.history.append(("assistant", reply, rec))
