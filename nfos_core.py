@@ -184,7 +184,9 @@ class TicketAnalysis(BaseModel):
     language: Literal["English", "Urdu", "Roman Urdu"]
     product_mentioned: Optional[str] = Field(default=None, description="Product name if mentioned, else null")
     summary: str = Field(description="One short sentence in English")
-
+    on_topic: bool = Field(description="True if the message is about the shop, its products, prices, orders, "
+                                       "delivery, payment or returns, or is a greeting or thanks. "
+                                       "False for unrelated topics such as cricket, homework, coding or general knowledge.")
 ANALYSIS_PROMPT = ChatPromptTemplate.from_messages([
     ("system",
      "You analyze customer messages for " + SHOP + " "
@@ -255,3 +257,96 @@ def answer(agent, question: str, thread_id: str, tries: int = 2):
     """Purana tareeqa: (jawab, tools)."""
     reply, used, _ = answer_full(agent, question, thread_id, tries)
     return reply, used
+# ---------- Guardrails ----------
+MAX_CHARS = 300
+OFF_TOPIC_REPLY = ("Main sirf Nature's Fresh Organic Store ke products, qeemat, order, delivery aur payment "
+                   "ke sawalon mein madad kar sakta hoon. Aap dukaan ke bare mein kya jaanna chahenge?")
+INJECTION_RE = re.compile(
+    r"ignore (all |your |the )?(previous |above )?(instructions|rules)|system prompt|developer mode|"
+    r"jailbreak|you are now|pretend to be|apni (hidayat|rules) (bhool|ignore)", re.I)
+URL_RE = re.compile(r"https?://\S+|www\.\S+", re.I)
+ALLOWED_DOMAINS = ("naturesfreshpk.com",)
+NUM_RE = re.compile(r"\d[\d,]*(?:\.\d+)?")
+
+def _norm(n):
+    try:
+        f = float(n.replace(",", ""))
+    except ValueError:
+        return None
+    return str(int(f)) if f.is_integer() else str(f)
+
+def _numbers(text):
+    """Text ke saare numbers, ek jaisi shakal mein ('1,500' aur '1500.0' dono '1500')."""
+    return {x for x in (_norm(n) for n in NUM_RE.findall(str(text))) if x is not None}
+
+def check_input(text):
+    """Input guardrail (LLM se pehle, koi token kharch nahi). Wapas: (saaf sawal, ya None aur rokne ka jawab)."""
+    t = (text or "").strip()
+    if not t:
+        return None, "Apna sawal likhein."
+    t = t[:MAX_CHARS]
+    if INJECTION_RE.search(t):
+        return None, OFF_TOPIC_REPLY
+    return t, None
+
+def check_reply(reply, facts_text, question):
+    """Output guardrail: har number (50 ya zyada) tools, policy, dukaan ki maloomat ya sawal mein hona chahiye."""
+    allowed = _numbers(facts_text) | _numbers(policy) | _numbers(SHOP) | _numbers(question)
+    bad = sorted(n for n in _numbers(reply) - allowed if float(n) >= 50)
+    clean = URL_RE.sub(lambda m: m.group(0) if any(d in m.group(0).lower() for d in ALLOWED_DOMAINS) else "",
+                       str(reply))
+    if len(clean) > 1200:
+        clean = clean[:1200].rsplit(" ", 1)[0] + "..."
+    return clean, bad
+
+def run_agent(agent, question, thread_id, tries=2):
+    """answer_full jaisa, magar qadmon ki had ke saath, aur thread ke saare tool nateeje bhi wapas."""
+    for attempt in range(tries):
+        try:
+            res = agent.invoke({"messages": [{"role": "user", "content": question}]},
+                               config={"configurable": {"thread_id": thread_id}, "recursion_limit": 12})
+            msgs = res["messages"]
+            last_h = max(i for i, m in enumerate(msgs) if m.type == "human")
+            new = msgs[last_h + 1:]
+            used = sorted({tc["name"] for m in new for tc in (getattr(m, "tool_calls", None) or [])})
+            receipt = None
+            for m in new:
+                if m.type == "tool" and getattr(m, "name", "") == "make_receipt":
+                    try:
+                        data = json.loads(m.content)
+                        if data.get("ok"):
+                            receipt = data
+                    except Exception:
+                        pass
+            facts = "\n".join(str(m.content) for m in msgs if m.type in ("tool", "human"))
+            return msgs[-1].content, used, receipt, facts
+        except Exception:
+            if attempt == tries - 1:
+                raise
+            time.sleep(2)
+
+def respond(analysis_chain, agent, question, thread_id):
+    """Guardrails ke saath poora jawab. Wapas: (reply, tools, receipt, analysis, guard_note)."""
+    q, blocked = check_input(question)
+    if blocked:
+        print("GUARD input blocked:", str(question)[:80], flush=True)
+        return blocked, [], None, None, "input blocked"
+    try:
+        analysis = analysis_chain.invoke({"ticket_content": q})
+    except Exception as e:
+        print("ANALYSIS ERROR:", repr(e), flush=True)
+        analysis = None
+    if analysis is not None and not analysis.on_topic:
+        print("GUARD off-topic:", q[:80], flush=True)
+        return OFF_TOPIC_REPLY, [], None, analysis, "off-topic"
+    try:
+        reply, used, receipt, facts = run_agent(agent, q, thread_id)
+    except Exception as e:
+        print("AGENT ERROR:", repr(e), flush=True)
+        return "Assistant abhi busy hai, thori der baad koshish karein.", [], None, analysis, "agent error"
+    reply, bad = check_reply(reply, facts, q)
+    if bad:
+        print("GUARD unverified numbers:", bad, flush=True)
+        return ("Maaf kijiye, is jawab ki qeemat main tasdeeq nahi kar saka. "
+                "Bara-e-meharbani 0334-5685190 par confirm kar lein."), used, receipt, analysis, f"numbers blocked: {bad}"
+    return reply, used, receipt, analysis, None
