@@ -1,6 +1,8 @@
 import json, re, time
+from datetime import datetime
 from pathlib import Path
 from typing import Literal, Optional
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 from pydantic import BaseModel, Field
@@ -15,6 +17,7 @@ policy = (BASE / "shop_policy.txt").read_text(encoding="utf-8")
 SHOP = ("Nature's Fresh Organic Store (NFOS), Malik Faujdar Plaza, D-13, Islamabad. It sells cold-pressed oils "
         "made in store, desi ghee, honey, rice, dry fruits, seeds, spices and herbal hair and body care products.")
 
+# ---------- Product tool ----------
 SIZE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(ml|l|ltr|litre|liter|kg|g|gm|gram)\b", re.I)
 UNIT = {"ml": ("ml", 1), "l": ("ml", 1000), "ltr": ("ml", 1000), "litre": ("ml", 1000), "liter": ("ml", 1000),
         "g": ("g", 1), "gm": ("g", 1), "gram": ("g", 1), "kg": ("g", 1000)}
@@ -34,6 +37,10 @@ def _rows_for(product):
     rows = rates[hay.apply(lambda s: all(w in s for w in words))]
     return rows if len(rows) else rates[hay.apply(lambda s: any(w in s for w in words))]
 
+def _filter_size(rows, want):
+    qty, unit = want
+    return rows[(rows["base_unit"].astype(str).str.lower() == unit) & ((rows["base_qty"] - qty).abs() < 1e-6)]
+
 @tool
 def lookup_product(product: str, size: str = "") -> str:
     """Find NFOS products by name (English or alias like 'arandi') and optional size such as '1 litre' or '60 ml'.
@@ -43,8 +50,7 @@ def lookup_product(product: str, size: str = "") -> str:
         return json.dumps({"found": False, "reason": "No product with this name in the rate list."})
     want = parse_size(size) if size else parse_size(product)
     if want is not None:
-        qty, unit = want
-        sized = rows[(rows["base_unit"].astype(str).str.lower() == unit) & ((rows["base_qty"] - qty).abs() < 1e-6)]
+        sized = _filter_size(rows, want)
         if not len(sized):
             sizes = ", ".join(rows["size"].astype(str).unique())
             return json.dumps({"found": False, "reason": f"This size is not in the rate list. Available sizes: {sizes}"})
@@ -52,17 +58,25 @@ def lookup_product(product: str, size: str = "") -> str:
     items = rows[["product_id", "name", "size", "price_pkr", "in_stock"]].head(8).to_dict("records")
     return json.dumps({"found": True, "items": items})
 
+# ---------- Delivery tool (SAMPLE rules) ----------
+def _delivery_fee(city_area, total):
+    """Rs 5,000 se upar muft; Islamabad (inside) 200; doosre shehar (outside) 350. Ghalat area par None."""
+    if total > 5000:
+        return 0
+    return {"inside": 200, "outside": 350}.get(str(city_area).strip().lower())
+
 @tool
 def delivery_charge(city_area: str, order_total_pkr: float) -> str:
     """Delivery charge in PKR from the NFOS policy. city_area is 'inside' (Islamabad) or 'outside' (other cities).
     Orders above Rs 5,000 get free delivery."""
-    if order_total_pkr > 5000:
-        return f"Free delivery: order total Rs {order_total_pkr:,.0f} is above Rs 5,000."
-    fee = {"inside": 200, "outside": 350}.get(city_area.strip().lower())
+    fee = _delivery_fee(city_area, order_total_pkr)
     if fee is None:
         return "Unknown area: use 'inside' or 'outside'."
+    if fee == 0:
+        return f"Free delivery: order total Rs {order_total_pkr:,.0f} is above Rs 5,000."
     return f"Delivery charge: Rs {fee}."
 
+# ---------- Order tool ----------
 ORDERS_DB = {
     "NF1001": {"items": "Onion Seed Oil 60 ML x2", "status": "Delivered", "city": "Islamabad", "payment": "Cash on delivery"},
     "NF1002": {"items": "Castor Oil 110 ML x1", "status": "In transit", "city": "Rawalpindi", "payment": "Easypaisa"},
@@ -78,8 +92,82 @@ def check_order_status(order_id: str) -> str:
         return json.dumps({"found": False, "reason": f"Order {order_id} not found. Ask the customer to check the ID."})
     return json.dumps({"found": True, "order_id": oid, **order})
 
-TOOLS = [lookup_product, delivery_charge, check_order_status]
+# ---------- Receipt tool (hisaab code karta hai, LLM nahi) ----------
+QTY_RE = re.compile(r"\bx\s*(\d+)|(\d+)\s*x\b|\bqty\s*(\d+)", re.I)
 
+def _pick_one(text):
+    """Ek item ki text se (row, qty, error)."""
+    m = QTY_RE.search(text)
+    qty = int(next(g for g in m.groups() if g)) if m else 1
+    name_part = SIZE_RE.sub(" ", QTY_RE.sub(" ", text))
+    rows = _rows_for(name_part)
+    if not len(rows):
+        return None, qty, f"'{text}': product not in the rate list."
+    want = parse_size(text)
+    if want is not None:
+        rows = _filter_size(rows, want)
+        if not len(rows):
+            return None, qty, f"'{text}': this size is not in the rate list."
+    if len(rows) > 1:
+        opts = "; ".join(f"{r['name']} {r['size']}" for _, r in rows.head(6).iterrows())
+        return None, qty, f"'{text}': which one? Options: {opts}"
+    row = rows.iloc[0]
+    if not bool(row["in_stock"]):
+        return None, qty, f"'{text}': {row['name']} is out of stock."
+    return row, qty, None
+
+@tool
+def make_receipt(items: str, city_area: str = "inside") -> str:
+    """Make an order estimate (receipt) with exact totals from the rate list.
+    items: separate items with ';', each with product, size and quantity,
+    for example 'Castor Oil 500 ml x2; Onion Seed Oil 60 ml x1'.
+    city_area: 'inside' (Islamabad) or 'outside' (other cities).
+    Returns JSON. If ok is false, ask the customer about the listed problems."""
+    lines, problems = [], []
+    for part in [p.strip() for p in re.split(r"[;\n]", items) if p.strip()]:
+        row, qty, err = _pick_one(part)
+        if err:
+            problems.append(err)
+            continue
+        price = float(row["price_pkr"])
+        lines.append({"item": f"{row['name']} {row['size']}", "qty": qty,
+                      "unit_price": price, "line_total": price * qty})
+    if problems or not lines:
+        return json.dumps({"ok": False, "problems": problems or ["No items given."]})
+    subtotal = sum(l["line_total"] for l in lines)
+    fee = _delivery_fee(city_area, subtotal)
+    if fee is None:
+        return json.dumps({"ok": False, "problems": ["city_area must be 'inside' or 'outside'."]})
+    now = datetime.now(ZoneInfo("Asia/Karachi"))
+    return json.dumps({"ok": True, "receipt_id": "NF-EST-" + now.strftime("%Y%m%d-%H%M%S"),
+                       "date": now.strftime("%d %b %Y %H:%M"), "city_area": str(city_area).lower(),
+                       "lines": lines, "subtotal": subtotal, "delivery": fee, "total": subtotal + fee})
+
+def receipt_text(r: dict) -> str:
+    """Receipt ko saada text mein likho (download ke liye)."""
+    w = 46
+    out = ["NATURE'S FRESH ORGANIC STORE (NFOS)".center(w),
+           "Malik Faujdar Plaza, D-13, Islamabad".center(w),
+           "0334-5685190 | www.naturesfreshpk.com".center(w),
+           "-" * w,
+           f"ORDER ESTIMATE  {r['receipt_id']}",
+           f"Date: {r['date']}",
+           "-" * w]
+    for l in r["lines"]:
+        out.append(f"{l['item'][:24]:<24}{l['qty']:>3} x {l['unit_price']:>7,.0f} ={l['line_total']:>8,.0f}")
+    out += ["-" * w,
+            f"{'Subtotal':<30}{r['subtotal']:>16,.0f}",
+            f"{'Delivery (' + r['city_area'] + ')':<30}{r['delivery']:>16,.0f}",
+            f"{'TOTAL (Rs)':<30}{r['total']:>16,.0f}",
+            "-" * w,
+            "Estimate only. Prices are for Dec 2026 and may",
+            "change. Delivery rules are sample rules.",
+            "Confirm your order on 0334-5685190."]
+    return "\n".join(out)
+
+TOOLS = [lookup_product, delivery_charge, check_order_status, make_receipt]
+
+# ---------- Structured analysis (v2) ----------
 CATEGORY_GUIDE = (
     "Categories:\n"
     "- Product: price, size, availability, stock, ingredients or how to use a product\n"
@@ -99,7 +187,6 @@ class TicketAnalysis(BaseModel):
 
 ANALYSIS_PROMPT = ChatPromptTemplate.from_messages([
     ("system",
-     "You analyze customer messages for NFOS, an online natural oils shop in Islamabad. "
      "You analyze customer messages for " + SHOP + " "
      "Messages may be in English, Urdu or Roman Urdu. "
      "Roman Urdu means Urdu written in English letters, for example 'Mera order kab aayega'. "
@@ -108,7 +195,8 @@ ANALYSIS_PROMPT = ChatPromptTemplate.from_messages([
     ("human", "{ticket_content}"),
 ])
 
-SYSTEM = f"""You are the customer support assistant of NFOS, an online natural oils shop in Islamabad.
+# ---------- Agent ----------
+SYSTEM = f"""You are the customer support assistant of {SHOP}
 Rules:
 1. For any price, size or stock question, call lookup_product. Never guess prices.
 2. For delivery charges, call delivery_charge. Islamabad is 'inside'; other cities are 'outside'.
@@ -118,31 +206,18 @@ Rules:
 5. Reply in the customer's language. Roman Urdu means Urdu written in English letters,
    like 'Aap ka order kal pohanch jayega'. Never use Urdu script unless the customer wrote in Urdu script.
 6. Keep replies under 80 words. If a tool says not found, tell the customer honestly.
+7. Delivery charges and return rules are sample rules for this project. When you give them, ask the customer to confirm on 0334-5685190.
+8. When the customer wants to order, or asks for a bill, receipt or total, call make_receipt.
+   Write items like 'Castor Oil 500 ml x2; Onion Seed Oil 60 ml x1'. If ok is false, ask about the listed problems.
+   Never write the bill yourself: the app shows the receipt below your reply. Just state the total in one line.
 
 Shop policy:
 {policy}"""
 
 def build(model_name: str = "openai/gpt-oss-20b"):
+    """Model, analysis chain aur agent banao. GROQ_API_KEY environment mein honi chahiye."""
     model = ChatGroq(model=model_name, temperature=0, max_retries=2)
     analysis_chain = (ANALYSIS_PROMPT | model.with_structured_output(TicketAnalysis)).with_retry(stop_after_attempt=3)
     try:
         from langchain.agents import create_agent
-        agent = create_agent(model, tools=TOOLS, system_prompt=SYSTEM, checkpointer=MemorySaver())
-    except ImportError:
-        from langgraph.prebuilt import create_react_agent
-        agent = create_react_agent(model, TOOLS, prompt=SYSTEM, checkpointer=MemorySaver())
-    return analysis_chain, agent
-
-def answer(agent, question: str, thread_id: str, tries: int = 2):
-    for attempt in range(tries):
-        try:
-            res = agent.invoke({"messages": [{"role": "user", "content": question}]},
-                               config={"configurable": {"thread_id": thread_id}})
-            msgs = res["messages"]
-            last_h = max(i for i, m in enumerate(msgs) if m.type == "human")
-            used = {tc["name"] for m in msgs[last_h + 1:] for tc in (getattr(m, "tool_calls", None) or [])}
-            return msgs[-1].content, sorted(used)
-        except Exception:
-            if attempt == tries - 1:
-                raise
-            time.sleep(2)
+        agent = create_agent(model,
