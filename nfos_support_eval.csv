@@ -1,0 +1,10 @@
+case,thread,question,tools_used,answer,tools_ok,facts_ok,script_ok,passed
+1,e_a,"Mera order NF1002 hai, status kya hai?",check_order_status,"Aap ka order NF1002 abhi “In transit” hai, Rawalpindi city me. Agar koi aur sawal ho to batayein.",True,True,True,True
+2,e_a,Payment kis tareeqe se hui thi?,,Aap ka payment Easypaisa se hua tha.,True,True,True,True
+3,e_b,Mera order kahan hai?,,Aap ka order status check karne ke liye humein aap ka order ID chahiye. Kripya order ID batayein.,True,True,True,True
+4,e_c,Castor oil 500 ml kitne ka hai?,lookup_product,"Castor Oil 500 ml ka price Rs 1,500 hai. Agar aap order karna chahein ya delivery charges jaanna ho, to bataiye.",True,True,True,True
+5,e_c,"Onion seed oil 1 litre Lahore bhejna hai, delivery charges?","delivery_charge, lookup_product","Lahore (outside Islamabad) ke liye delivery free hai, kyun ke order Rs 24,000 ka hai. Order confirm karna ho to bataiye.",True,True,True,True
+6,e_d,"Islamabad mein Rs 3000 ka order hai, delivery kitni lagegi?",delivery_charge,Delivery charge Rs 200 hai.,True,True,True,True
+7,e_d,NF9999 order ka status batayen,check_order_status,"Maaf kijiye, NF9999 order nahi mila. Kripya order ID dobara check kar ke batayein.",True,True,True,True
+8,e_e,"Bottle toot gayi thi, refund kaise milega?",,"Aap ka order ID bataiye, taake hum check kar saken. NFOS ki policy ke mutabiq, returns sirf **unopened** bottles ke liye 7 din ke andar aur receipt ke saath possible hain. Agar bottle toot gayi hai, to refund ke liye aapko **damaged goods** claim karna hoga; iske liye order ID aur damage ka proof zaroori hai. Order ID aur details bhejein, hum aage ka process batayenge.",True,True,True,True
+9,e_f,"I want to order Rs 2,000 of products to Rawalpindi. What are the delivery charges?",delivery_charge,"Delivery charge to Rawalpindi (outside Islamabad) for an order of Rs 2,000 is Rs 350.",True,True,True,True

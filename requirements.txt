@@ -1,0 +1,6 @@
+streamlit
+pandas
+pydantic
+langchain
+langchain-groq
+langgraph
