@@ -220,4 +220,38 @@ def build(model_name: str = "openai/gpt-oss-20b"):
     analysis_chain = (ANALYSIS_PROMPT | model.with_structured_output(TicketAnalysis)).with_retry(stop_after_attempt=3)
     try:
         from langchain.agents import create_agent
-        agent = create_agent(model,
+        agent = create_agent(model, tools=TOOLS, system_prompt=SYSTEM, checkpointer=MemorySaver())
+    except ImportError:
+        from langgraph.prebuilt import create_react_agent
+        agent = create_react_agent(model, TOOLS, prompt=SYSTEM, checkpointer=MemorySaver())
+    return analysis_chain, agent
+
+def answer_full(agent, question: str, thread_id: str, tries: int = 2):
+    """Wapas: (jawab, chale hue tools, receipt dict ya None)."""
+    for attempt in range(tries):
+        try:
+            res = agent.invoke({"messages": [{"role": "user", "content": question}]},
+                               config={"configurable": {"thread_id": thread_id}})
+            msgs = res["messages"]
+            last_h = max(i for i, m in enumerate(msgs) if m.type == "human")
+            new = msgs[last_h + 1:]
+            used = sorted({tc["name"] for m in new for tc in (getattr(m, "tool_calls", None) or [])})
+            receipt = None
+            for m in new:
+                if m.type == "tool" and getattr(m, "name", "") == "make_receipt":
+                    try:
+                        data = json.loads(m.content)
+                        if data.get("ok"):
+                            receipt = data
+                    except Exception:
+                        pass
+            return msgs[-1].content, used, receipt
+        except Exception:
+            if attempt == tries - 1:
+                raise
+            time.sleep(2)
+
+def answer(agent, question: str, thread_id: str, tries: int = 2):
+    """Purana tareeqa: (jawab, tools)."""
+    reply, used, _ = answer_full(agent, question, thread_id, tries)
+    return reply, used
