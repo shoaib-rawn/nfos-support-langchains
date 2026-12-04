@@ -167,7 +167,7 @@ def receipt_text(r: dict) -> str:
 
 TOOLS = [lookup_product, delivery_charge, check_order_status, make_receipt]
 
-# ---------- Structured analysis (v2) ----------
+# ---------- Structured analysis (v2 + on_topic) ----------
 CATEGORY_GUIDE = (
     "Categories:\n"
     "- Product: price, size, availability, stock, ingredients or how to use a product\n"
@@ -184,9 +184,10 @@ class TicketAnalysis(BaseModel):
     language: Literal["English", "Urdu", "Roman Urdu"]
     product_mentioned: Optional[str] = Field(default=None, description="Product name if mentioned, else null")
     summary: str = Field(description="One short sentence in English")
-     on_topic: bool = Field(description="True if the message is about the shop, its products, prices, orders, "
+    on_topic: bool = Field(description="True if the message is about the shop, its products, prices, orders, "
                                        "delivery, payment or returns, or is a greeting or thanks. "
                                        "False for unrelated topics such as cricket, homework, coding or general knowledge.")
+
 ANALYSIS_PROMPT = ChatPromptTemplate.from_messages([
     ("system",
      "You analyze customer messages for " + SHOP + " "
@@ -257,6 +258,7 @@ def answer(agent, question: str, thread_id: str, tries: int = 2):
     """Purana tareeqa: (jawab, tools)."""
     reply, used, _ = answer_full(agent, question, thread_id, tries)
     return reply, used
+
 # ---------- Guardrails ----------
 MAX_CHARS = 300
 OFF_TOPIC_REPLY = ("Main sirf Nature's Fresh Organic Store ke products, qeemat, order, delivery aur payment "
@@ -336,7 +338,7 @@ def respond(analysis_chain, agent, question, thread_id):
     except Exception as e:
         print("ANALYSIS ERROR:", repr(e), flush=True)
         analysis = None
-    if analysis is not None and not analysis.on_topic:
+    if analysis is not None and getattr(analysis, "on_topic", True) is False:
         print("GUARD off-topic:", q[:80], flush=True)
         return OFF_TOPIC_REPLY, [], None, analysis, "off-topic"
     try:
