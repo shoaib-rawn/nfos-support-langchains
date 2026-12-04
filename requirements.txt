@@ -4,3 +4,4 @@ pydantic
 langchain
 langchain-groq
 langgraph
+tzdata
