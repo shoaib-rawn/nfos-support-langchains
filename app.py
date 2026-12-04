@@ -1,4 +1,4 @@
-%%writefile app.py
+
 import os, uuid
 import streamlit as st
 
