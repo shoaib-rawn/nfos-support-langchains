@@ -30,15 +30,14 @@ def catalog():
 
 analysis_chain, agent = load(CHAT_MODEL)
 
-MAX_MSG = 20
+MAX_MSG, MAX_CHARS = 20, 300
 ss = st.session_state
 ss.setdefault("thread_id", str(uuid.uuid4()))
 ss.setdefault("history", [])          # (role, text, receipt ya None)
 ss.setdefault("last", None)
-ss.setdefault("guard", None)
 
 st.title("NFOS customer support")
-st.caption(f"LangChain + LangGraph agent with guardrails · real rate list · English or Roman Urdu · model: {CHAT_MODEL}")
+st.caption(f"LangChain + LangGraph agent · prices from the real rate list · English or Roman Urdu · model: {CHAT_MODEL}")
 
 with st.sidebar:
     tab_items, tab_info = st.tabs(["Shop items", "Analysis"])
@@ -67,23 +66,20 @@ with st.sidebar:
         st.caption("Chat mein naam aur size aise likho: 'Castor Oil 500 ML x2'")
 
     with tab_info:
-        if ss.guard:
-            st.warning(f"Guardrail: {ss.guard}")
         if ss.last:
             a, used = ss.last
             st.metric("Category", a.category)
             st.write(f"Sentiment: **{a.sentiment}**")
             st.write(f"Urgency: **{a.urgency_score}/5**")
             st.write(f"Language: **{a.language}**")
-            st.write(f"On topic: **{a.on_topic}**")
             st.write(f"Tools used: {', '.join(used) or 'none'}")
             st.caption(a.summary)
-        elif not ss.guard:
+        else:
             st.caption("Send a message to see the analysis.")
 
     st.divider()
     if st.button("New conversation"):
-        ss.thread_id, ss.history, ss.last, ss.guard = str(uuid.uuid4()), [], None, None
+        ss.thread_id, ss.history, ss.last = str(uuid.uuid4()), [], None
         st.rerun()
     st.caption(f"Messages: {len(ss.history) // 2}/{MAX_MSG}")
 
@@ -105,19 +101,29 @@ if not ss.history:
 
 q = st.chat_input("Apna sawal likho...")
 if q:
+    q = q.strip()[:MAX_CHARS]
     if len(ss.history) // 2 >= MAX_MSG:
         st.warning("Is session ki had poori ho gayi. 'New conversation' dabao.")
     else:
-        shown = q.strip()[:nfos_core.MAX_CHARS]
-        ss.history.append(("user", shown, None))
+        ss.history.append(("user", q, None))
         with st.chat_message("user"):
-            st.markdown(shown)
+            st.markdown(q)
         with st.chat_message("assistant"):
             with st.spinner("Soch raha hoon..."):
-                reply, used, rec, analysis, note = nfos_core.respond(analysis_chain, agent, q, ss.thread_id)
+                try:
+                    reply, used, rec = nfos_core.answer_full(agent, q, ss.thread_id)
+                except Exception as e:
+                    print("AGENT ERROR:", repr(e), flush=True)
+                    reply = ("Assistant abhi busy hai, thori der baad koshish karein. "
+                             f"(debug: {type(e).__name__}: {str(e)[:200]})")
+                    used, rec = [], None
+                try:
+                    analysis = analysis_chain.invoke({"ticket_content": q})
+                except Exception as e:
+                    print("ANALYSIS ERROR:", repr(e), flush=True)
+                    analysis = None
             st.markdown(reply)
         ss.history.append(("assistant", reply, rec))
-        ss.guard = note
         if analysis:
             ss.last = (analysis, used)
         st.rerun()
